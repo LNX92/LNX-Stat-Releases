@@ -1,0 +1,75 @@
+# Builds LNX Stat from the private source repository on a GitHub-hosted runner, records build provenance
+# (artifact attestation) for every file and uploads the files to the release of the same version here.
+# Check a download with:  gh attestation verify <file> -R LNX92/LNX-Stat-Releases
+#
+# Needs the secret LNXSTAT_DEPLOY_KEY: the private half of a read-only deploy key of LNX92/LNX-Stat.
+name: Build and release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Sürüm, ör. 0.3.0 (LNX-Stat deposunda v<sürüm> etiketi olmalı; bu depoda aynı adlı sürüm olmalı)"
+        required: true
+
+permissions:
+  contents: write       # upload release assets
+  id-token: write       # sign the attestations (Sigstore)
+  attestations: write   # store the attestations
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Kaynak kodu al
+        uses: actions/checkout@v7
+        with:
+          repository: LNX92/LNX-Stat
+          ref: v${{ inputs.version }}
+          ssh-key: ${{ secrets.LNXSTAT_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: .NET 8 ve 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Testler
+        shell: pwsh
+        run: dotnet test tests/LnxStat.Core.Tests -c Release
+
+      - name: Windows kurulum dosyası
+        shell: pwsh
+        run: ./build-installer.ps1 -Version ${{ inputs.version }}
+
+      - name: Linux paketleri
+        shell: pwsh
+        run: ./build-linux.ps1 -Version ${{ inputs.version }}
+
+      - name: SHA-256 özetleri
+        shell: pwsh
+        working-directory: artifacts
+        run: |
+          Get-ChildItem LnxStat-Setup-*.exe, *.deb, *.tar.gz | Sort-Object Name |
+            ForEach-Object { "{0} *{1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } |
+            Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+
+      - name: Derleme kanıtı (attestation)
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            artifacts/LnxStat-Setup-*.exe
+            artifacts/*.deb
+            artifacts/*.tar.gz
+
+      - name: Sürüme yükle
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(Get-ChildItem artifacts/LnxStat-Setup-*.exe, artifacts/*.deb, artifacts/*.tar.gz, artifacts/SHA256SUMS.txt | ForEach-Object FullName)
+          gh release upload "v${{ inputs.version }}" @files --clobber -R "${{ github.repository }}"
